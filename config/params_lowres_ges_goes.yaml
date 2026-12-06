@@ -13,12 +13,12 @@ base_config: &BASE_CONFIG
   save_checkpoint: True
   save_model_freq: 1
   valid_frequency: 1
-  valid_max_files: 1200
-  heldout_metric_source: metar
+  valid_max_files: 9999
+  heldout_metric_source: all
   optimizer_type: "AdamW"
   weight_decay: 0.01
   scheduler: "ReduceLROnPlateau"
-  scheduler_patience: 10
+  scheduler_patience: 20
   lr_reduce_factor: 0.5
   lr: 7E-4
   warmup_iters: 2000
@@ -29,7 +29,7 @@ base_config: &BASE_CONFIG
   # ============================================================================
   # DDP/OPTIMIZATION PARAMETERS
   # ============================================================================
-  prefetch_factor: 4
+  prefetch_factor: 2
   non_blocking: True
   ddp_find_unused_parameters: False
   ddp_static_graph: False
@@ -47,13 +47,14 @@ base_config: &BASE_CONFIG
   # ============================================================================
   # DATA PATHS AND SPECIFICATIONS
   # ============================================================================
-  data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges"
-  train_data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes/train_data"
-  valid_data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes/valid_data"
-  test_data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes/test_data"
+  data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes_station_qc"
+  train_data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes_station_qc/train_data"
+  valid_data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes_station_qc/valid_data"
+  test_data_path: "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes_station_qc/test_data"
   checkpoint_path: "./checkpoint"
   best_checkpoint_path: "./best_checkpoint"
   resume_checkpoint_path: None #To be provided only when resuming from checkpoint. Must include best_ckpt.tar or ckpt.tar at the end of the path!
+  resume_lr: None # None = continue with the checkpoint's lr; set a value to override it on resume
 
   # Input/output variables and channels
   inp_pred_vars: ["rtma_ges_q", "rtma_ges_t", "rtma_ges_u10", "rtma_ges_v10"]
@@ -109,6 +110,7 @@ base_config: &BASE_CONFIG
   hold_out_ratio_min: 0.05
   hold_out_ratio_max: 0.30
   hold_out_block_prob: 0.3
+  station_blocking_type: "centered" # "none" (fraction only), "universal", or "centered"
   hold_out_block_min: 64
   hold_out_block_max: 192
   heldout_loss_weight: 0.3

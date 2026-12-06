@@ -45,7 +45,7 @@ def auto_type(value):
 
 
 def _arg_type(example):
-    if isinstance(example, bool):  # before int: bool is a subclass of int
+    if isinstance(example, bool):
         return str2bool
     if isinstance(example, int):
         return int
@@ -65,19 +65,7 @@ def load_config_section(config_filepath, config_name="EncDec"):
 
 
 def set_user_params(parser, config_name="EncDec"):
-    """
-    Let the user override any parameter in an ADAF config file from the command line.
-
-    One --flag is generated per key in the config's `config_name` section, typed from its
-    YAML value (bool -> true/false, list -> space-separated values, None -> auto), so every
-    config key is overridable and new keys need no code change here. The parser must already
-    define --config_filepath. Called before YParams is built; pass the result to
-    YParams.override_from_cli.
-
-    Input: instantiated argparse.ArgumentParser() object
-    Output: parsed args (None for every flag not given on the command line)
-    """
-    # Strip -h so --help is answered below, after the config flags exist
+    """Add CLI overrides for the selected YAML section and parse the arguments."""
     argv = [a for a in sys.argv[1:] if a not in ("-h", "--help")]
     known, _ = parser.parse_known_args(argv)
     config = load_config_section(known.config_filepath, config_name)
