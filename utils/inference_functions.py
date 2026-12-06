@@ -86,8 +86,18 @@ def reverse_norm(arr, vmin, vmax, channel_axis=0):
 # DATA PREPARATION & MODEL INFERENCE
 # ============================================================================
 
-def build_model_input_from_netcdf(nc_file, p, include_metar=True):
-    """Loads NetCDF inputs matching train/serve pipeline transformations."""
+def build_model_input_from_netcdf(nc_file, p, deny_goes_channels=None, deny_goes_hours=None,
+                                  deny_station=None, deny_station_hours=None, only_station=None):
+    """Loads NetCDF inputs matching train/serve pipeline transformations.
+    deny_goes_channels selects channels to zero (e.g. ["goes_channel_02","goes_channel_07"]); 
+    deny_goes_hours selects hours to deny (0 = most recent, then 1, then 2 (oldest)). Should be provided as a list (e.g. [2]). If omitted, all hours are zeroed.
+    deny_station = (y, x) removes that station from the model input only (targets and obs_norm keep it);
+    deny_station_hours uses the same hour convention as deny_goes_hours (default: all hours).
+    only_station = (y, x) removes every OTHER station from the model input, at all hours (zero = no station in the
+    input channels, which is how absent stations are represented); targets and obs_norm are untouched. It is applied
+    before deny_station, so only_station + deny_station leaves no stations at the denied hours.
+    """
+    
     ds = xr.open_dataset(nc_file, engine="netcdf4")
 
     try:
@@ -107,28 +117,47 @@ def build_model_input_from_netcdf(nc_file, p, include_metar=True):
         # Observations
         obs = ds[p.inp_obs_vars].to_array().to_numpy()[:, -p.obs_time_window:, :]
 
-        # Satellite Data (4 bands x 3 time steps -> 12 channels)
+        # Satellite Data (4 bands x 3 time steps -> 12 channels); none for no-GOES models (inp_sat_vars is empty)
         sat_window = getattr(p, "obs_time_window", 3)
-        sat = ds[p.inp_sat_vars].to_array().to_numpy()[:, -sat_window:, :]
+        if len(p.inp_sat_vars) > 0:
+            sat = ds[p.inp_sat_vars].to_array().to_numpy()[:, -sat_window:, :]
+        else:
+            sat = np.zeros((0, sat_window, H, W), dtype=np.float32)
+
+        if deny_goes_channels:
+            channel_names = list(p.inp_sat_vars)
+            unknown = set(deny_goes_channels) - set(channel_names)
+            if unknown:
+                raise ValueError(f"Unknown satellite channels: {sorted(unknown)}")
+
+            hours = (
+                range(sat.shape[1])
+                if deny_goes_hours is None
+                else deny_goes_hours
+            )
+            hours = list(hours)
+            if any(not isinstance(hour, int) or hour < 0 or hour >= sat.shape[1]
+                for hour in hours):
+                raise ValueError(
+                    f"deny_goes_hours must contain integers from 0 to {sat.shape[1] - 1}"
+                )
+
+            for channel in deny_goes_channels:
+                channel_idx = channel_names.index(channel)
+                for hour in hours:
+                    sat[channel_idx, -(hour + 1), :, :] = 0
+
         inp_sat = sat.reshape((-1, H, W))
 
-        # Optional METAR filtering from CLI/flag
-        if (not include_metar) and ("obs_source" in ds):
-            obs_source = ds["obs_source"].to_numpy()
-            obs[:, :, obs_source == 2] = 0
-
-        # Optional train_obs_source filtering (e.g. metar-only runs)
-        _tsrc = getattr(p, "train_obs_source", "all")
-        if _tsrc in ("metar", "mesonet") and ("obs_source" in ds):
-            _code = 2 if _tsrc == "metar" else 1
-            obs = obs * (ds["obs_source"].to_numpy() == _code)
-
+        # obs_mask (data prep): all variables present at every hour of the window; zeros there (e.g. calm wind) are valid obs
+        station_mask = ds["obs_mask"].to_numpy().astype(bool)
+        obs_presence_mask = np.broadcast_to(station_mask, obs.shape[1:]).astype(np.uint8)
         obs_tar = obs[:, -1]
-        obs_tar_mask = (obs_tar != 0).astype(np.float32)
+        obs_tar_mask = np.broadcast_to(station_mask, obs_tar.shape).astype(np.float32)
 
         # Hold-out mask generation matching training dataloader
         if p.hold_out_obs:
-            obs_idx = np.flatnonzero((obs[:, -1] != 0).any(axis=0).ravel())
+            obs_idx = np.flatnonzero(station_mask.ravel())
             hold_out_num = int(len(obs_idx) * p.hold_out_obs_ratio)
 
             if p.obs_mask_seed is None or p.obs_mask_seed < 0:
@@ -144,10 +173,26 @@ def build_model_input_from_netcdf(nc_file, p, include_metar=True):
             obs_mask = obs_mask.reshape(H, W)
 
             inp_obs = obs * (1.0 - obs_mask)
-            inp_obs = inp_obs.reshape((-1, H, W))
         else:
-            inp_obs = obs.reshape((-1, H, W))
+            inp_obs = obs.copy()
             obs_mask = np.zeros((H, W), dtype=np.float32)
+
+        if only_station is not None:
+            only_y, only_x = only_station
+            if not station_mask[only_y, only_x]:
+                raise ValueError(f"only_station {tuple(only_station)} is not in obs_mask of {nc_file}.")
+            kept = inp_obs[:, :, only_y, only_x].copy()
+            inp_obs[:] = 0
+            inp_obs[:, :, only_y, only_x] = kept
+
+        if deny_station is not None:
+            hours = list(range(obs.shape[1]) if deny_station_hours is None else deny_station_hours)
+            if any(not isinstance(hour, int) or hour < 0 or hour >= obs.shape[1] for hour in hours):
+                raise ValueError(f"deny_station_hours must contain integers from 0 to {obs.shape[1] - 1}")
+            station_y, station_x = deny_station
+            for hour in hours:
+                inp_obs[:, -(hour + 1), station_y, station_x] = 0
+        inp_obs = inp_obs.reshape((-1, H, W))
 
         # Targets (Normalized space)
         field_tar = ds[p.field_tar_vars].to_array().to_numpy()[:, :H, :W]
@@ -184,6 +229,9 @@ def build_model_input_from_netcdf(nc_file, p, include_metar=True):
             "target_field_obs_res_norm": field_obs_tar_res.astype(np.float32),
             "obs_tar_mask": obs_tar_mask.astype(np.float32),
             "obs_mask": obs_mask.astype(np.float32),
+            "obs_presence_mask": obs_presence_mask,
+            # station obs before random holdout; station locations are obs_presence_mask, not obs != 0
+            "obs_norm": obs.astype(np.float32),
         }
         return inp, aux
     finally:
@@ -375,6 +423,16 @@ def _run_and_package(model, inp_np, aux, params, device, unnorm_pred, unnorm_anl
         for v in field_tar_vars
     ]
 
+    if "output_q" in output_channel_names:
+        q_idx = output_channel_names.index("output_q")
+        for output_array in (
+            pred_analysis_unnorm,
+            target_analysis_unnorm,
+            pred_residual_unnorm,
+            target_residual_unnorm,
+        ):
+            output_array[q_idx] *= 1000.0
+
     channel_maps = {
         "input_pred": {i: v for i, v in enumerate(inp_pred_vars)},
         "input_obs": {i: v for i, v in enumerate(inp_obs_vars)},
@@ -413,11 +471,20 @@ def _run_and_package(model, inp_np, aux, params, device, unnorm_pred, unnorm_anl
     return results
 
 
-def run_model_inference(model, nc_path, params, stats_path, device, include_metar=True):
-    """Runs model inference on a NetCDF file, unnormalizes outputs with the min-max stats in
-    stats_path, and returns a packaged dictionary of results.
+def run_model_inference(model, nc_path, params, stats_path, device, deny_goes_channels=None, deny_goes_hours=None,
+                        deny_station=None, deny_station_hours=None, only_station=None, include_metar=None):
+    """Runs model inference on a NetCDF file (optionally denying GOES channels/hours or stations,
+    or keeping only_station), unnormalizes outputs with the min-max stats in stats_path, sets
+    invalid/padding cells to NaN, and returns a packaged dictionary of results.
+
+    include_metar is accepted for old callers (predict.py, evaluation.py) and ignored: METAR
+    handling was removed upstream (one obs source only).
     """
-    inp_np, aux = build_model_input_from_netcdf(nc_path, params, include_metar=include_metar)
+    if include_metar is False:
+        logger.warning("run_model_inference: include_metar=False ignored (METAR handling was removed; one obs source)")
+    inp_np, aux = build_model_input_from_netcdf(nc_path, params, deny_goes_channels=deny_goes_channels,
+                                                deny_goes_hours=deny_goes_hours, deny_station=deny_station,
+                                                deny_station_hours=deny_station_hours, only_station=only_station)
 
     rtma_anl_vmin, rtma_anl_vmax = load_stats(stats_path, params.field_tar_vars)
     pred_input_vmin, pred_input_vmax = load_stats(stats_path, params.inp_pred_vars)
@@ -465,6 +532,7 @@ def plot_output_channel(results_dict, channel_name,
                         channel_to_select="prediction_analysis_unnorm", 
                         colorbar_scale_style="normal",
                         abs_min=None, abs_max=None,
+                        use_abs_err=False,
                         title_str=None, 
                         colorbar_label=None, 
                         plot_savepath=None, 
@@ -479,6 +547,9 @@ def plot_output_channel(results_dict, channel_name,
     idx = output_names.index(channel_name)
     arr = results_dict[channel_to_select][idx]
 
+    if use_abs_err:
+        arr = np.abs(arr)
+    
     lat = np.asarray(results_dict['lat'])
     lon = np.asarray(results_dict['lon'])
     extent = [float(np.min(lon)), float(np.max(lon)), float(np.min(lat)), float(np.max(lat))]
